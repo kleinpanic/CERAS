@@ -11,21 +11,6 @@
 #define DEFAULT_OFFSET_X 100
 #define DEFAULT_OFFSET_Y 100
 
-struct _GUIComponents {
-    GtkWidget *window;
-    GtkWidget *record_toggle;
-    GtkWidget *camera_toggle;
-    GtkWidget *audio_toggle;      /* Audio toggle button */
-    GtkWidget *source_combo;
-    GtkWidget *quality_combo;
-    GtkWidget *resolution_combo;
-    GtkWidget *audio_codec_combo; /* Audio codec selection */
-    GtkWidget *fps_selector;      /* FPS selector */
-    GtkWidget *webcam_resolution_combo; /* Webcam resolution selection */
-    GtkWidget *info_label;
-    GtkWidget *preview_area;
-};
-
 /* Generate CSS using values from config.h, and insert newlines between rules */
 static char *generate_css(void) {
     char *css_data = malloc(512);
@@ -60,12 +45,14 @@ GUIComponents* gui_init() {
 
     /* Apply CSS styling using dynamically generated CSS from config.h */
     char *css_data = generate_css();
-    GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(provider, css_data, -1, NULL);
-    GtkStyleContext *context = gtk_widget_get_style_context(gui->window);
-    gtk_style_context_add_provider(context, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(provider);
-    free(css_data);
+    if (css_data) {
+        GtkCssProvider *provider = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(provider, css_data, -1, NULL);
+        GtkStyleContext *context = gtk_widget_get_style_context(gui->window);
+        gtk_style_context_add_provider(context, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+        g_object_unref(provider);
+        free(css_data);
+    }
 
     GtkWidget *grid = gtk_grid_new();
     gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
@@ -198,14 +185,16 @@ void gui_cleanup(GUIComponents* gui) {
 RecordSource gui_get_record_source(GUIComponents* gui) {
     if (!gui || !gui->source_combo)
         return RECORD_SOURCE_ALL;
-    const char* sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->source_combo));
+    gchar* sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->source_combo));
     if (!sel)
         return RECORD_SOURCE_ALL;
+    RecordSource src = RECORD_SOURCE_MONITOR;
     if (strcmp(sel, "Window") == 0)
-        return RECORD_SOURCE_WINDOW;
-    if (strcmp(sel, "All") == 0)
-        return RECORD_SOURCE_ALL;
-    return RECORD_SOURCE_MONITOR;
+        src = RECORD_SOURCE_WINDOW;
+    else if (strcmp(sel, "All") == 0)
+        src = RECORD_SOURCE_ALL;
+    g_free(sel);
+    return src;
 }
 
 Quality gui_get_quality(GUIComponents* gui) {
@@ -220,20 +209,23 @@ Quality gui_get_quality(GUIComponents* gui) {
     }
 }
 
-const char* gui_get_resolution(GUIComponents* gui) {
-    if (!gui || !gui->resolution_combo)
-        return "Full";
-    return gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->resolution_combo));
+char* gui_get_resolution(GUIComponents* gui) {
+    gchar *sel = NULL;
+    if (gui && gui->resolution_combo)
+        sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->resolution_combo));
+    return sel ? sel : g_strdup("Full");
 }
 
-const char* gui_get_monitor_name(GUIComponents* gui) {
+char* gui_get_monitor_name(GUIComponents* gui) {
     if (!gui || !gui->source_combo)
         return NULL;
-    const char* sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->source_combo));
+    gchar* sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->source_combo));
     if (!sel)
         return NULL;
-    if ((strcmp(sel, "All") == 0) || (strcmp(sel, "Window") == 0))
+    if ((strcmp(sel, "All") == 0) || (strcmp(sel, "Window") == 0)) {
+        g_free(sel);
         return NULL;
+    }
     return sel;
 }
 
@@ -261,14 +253,16 @@ void gui_populate_source_combo(GUIComponents *gui) {
 AudioCodec gui_get_audio_codec(GUIComponents* gui) {
     if (!gui || !gui->audio_codec_combo)
         return AUDIO_CODEC_AAC;
-    const char *sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->audio_codec_combo));
+    gchar *sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->audio_codec_combo));
     if (!sel)
         return AUDIO_CODEC_AAC;
+    AudioCodec codec = AUDIO_CODEC_AAC;
     if (strcmp(sel, "PCM") == 0)
-        return AUDIO_CODEC_PCM;
-    if (strcmp(sel, "Opus") == 0)
-        return AUDIO_CODEC_OPUS;
-    return AUDIO_CODEC_AAC;
+        codec = AUDIO_CODEC_PCM;
+    else if (strcmp(sel, "Opus") == 0)
+        codec = AUDIO_CODEC_OPUS;
+    g_free(sel);
+    return codec;
 }
 
 int gui_get_fps(GUIComponents* gui) {
@@ -277,9 +271,10 @@ int gui_get_fps(GUIComponents* gui) {
     return (int) gtk_spin_button_get_value(GTK_SPIN_BUTTON(gui->fps_selector));
 }
 
-const char* gui_get_webcam_resolution(GUIComponents* gui) {
-    if (!gui || !gui->webcam_resolution_combo)
-        return "Default";
-    return gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->webcam_resolution_combo));
+char* gui_get_webcam_resolution(GUIComponents* gui) {
+    gchar *sel = NULL;
+    if (gui && gui->webcam_resolution_combo)
+        sel = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(gui->webcam_resolution_combo));
+    return sel ? sel : g_strdup("Default");
 }
 
