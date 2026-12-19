@@ -50,13 +50,15 @@ RecordSource gui_get_record_source(GUIComponents* gui);
 /* Get the quality setting (Low/Medium/High) */
 Quality gui_get_quality(GUIComponents* gui);
 
-/* Get the resolution selection string (e.g., "Full", "1080p", etc.) */
-const char* gui_get_resolution(GUIComponents* gui);
+/* Get the resolution selection string (e.g., "Full", "1080p", etc.).
+   The caller frees the result with g_free(). */
+char* gui_get_resolution(GUIComponents* gui);
 
 /* Get the selected monitor name from the source combo.
    Returns NULL if the user selected "All" or "Window".
+   The caller frees the result with g_free().
 */
-const char* gui_get_monitor_name(GUIComponents* gui);
+char* gui_get_monitor_name(GUIComponents* gui);
 
 /* Populate the source combo with available monitors in addition to "All" and "Window". */
 void gui_populate_source_combo(GUIComponents *gui);
@@ -69,8 +71,9 @@ AudioCodec gui_get_audio_codec(GUIComponents* gui);
 /* Get the selected FPS value */
 int gui_get_fps(GUIComponents* gui);
 
-/* Get the selected webcam resolution option (e.g., "Default" or "640x480") */
-const char* gui_get_webcam_resolution(GUIComponents* gui);
+/* Get the selected webcam resolution option (e.g., "Default" or "640x480").
+   The caller frees the result with g_free(). */
+char* gui_get_webcam_resolution(GUIComponents* gui);
 
 int get_monitor_geometry(const char *monitor_name, int *x, int *y, int *width, int *height);
 

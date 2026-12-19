@@ -25,10 +25,6 @@
 /* Global debug flag: if set, extra debug info is printed */
 static int g_debug = 0;
 
-/* Macro for debug printing */
-#define DEBUG_PRINT(fmt, ...) \
-    do { if (g_debug) fprintf(stderr, "[DEBUG] " fmt "\n", ##__VA_ARGS__); } while (0)
-
 /* Structure and idle callback for updating the preview safely */
 typedef struct {
     GtkWidget *image;
@@ -58,7 +54,7 @@ static char* prompt_for_filename(GtkWindow *parent, const char *default_name);
 
 /* Global variables */
 static GUIComponents *gui;
-static int is_recording = 0;
+static volatile int is_recording = 0;
 static EncoderContext* enc_ctx = NULL;
 static RecorderContext* rec_ctx = NULL;
 static AudioContext* audio_ctx = NULL;
@@ -68,6 +64,19 @@ static pthread_t webcam_thread;
 static time_t recording_start_time = 0;
 static volatile int camera_running = 0;
 static volatile int camera_thread_running = 0;
+static int audio_thread_started = 0;
+/* Settings read on the GTK thread before a worker thread starts (GTK is not thread-safe) */
+static int record_fps = 30;
+static int webcam_640x480 = 0;
+
+/* Put the record toggle back to "off" without re-running its handler */
+static void on_record_toggle(GtkToggleButton *toggle_button, gpointer user_data);
+static void reset_record_toggle(GtkToggleButton *toggle_button) {
+    g_signal_handlers_block_by_func(toggle_button, G_CALLBACK(on_record_toggle), NULL);
+    gtk_toggle_button_set_active(toggle_button, FALSE);
+    g_signal_handlers_unblock_by_func(toggle_button, G_CALLBACK(on_record_toggle), NULL);
+    gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+}
 
 /* Get file size (in bytes) of the output file */
 static off_t get_file_size(const char* filename) {
@@ -77,10 +86,11 @@ static off_t get_file_size(const char* filename) {
 
 /* Timer callback to update elapsed time and file size in the info label */
 static gboolean update_info_callback(gpointer data) {
+    (void)data;
     if (!is_recording || !enc_ctx) return FALSE;
     time_t now = time(NULL);
     int elapsed = (int)difftime(now, recording_start_time);
-    off_t fsize = get_file_size(enc_ctx->filename);
+    off_t fsize = get_file_size(enc_ctx->fullpath);
     char info[512];
     snprintf(info, sizeof(info), "Elapsed: %d sec | File Size: %ld bytes | Output: %.100s",
              elapsed, (long)(fsize > 0 ? fsize : 0), enc_ctx->filename);
@@ -90,6 +100,7 @@ static gboolean update_info_callback(gpointer data) {
 
 /* Audio capture thread */
 void* audio_thread_func(void* arg) {
+    (void)arg;
     int buffer_frames = 1024;
     int bytes_per_frame = audio_ctx->channels * 2; // S16_LE
     int buffer_size = buffer_frames * bytes_per_frame;
@@ -109,14 +120,16 @@ void* audio_thread_func(void* arg) {
 
 /* Video recording thread */
 void* record_thread_func(void* arg) {
-    int fps = gui_get_fps(gui);
+    (void)arg;
+    int fps = record_fps > 0 ? record_fps : 30;
     int linesize = 0;
     while (is_recording) {
         if(rec_ctx && rec_ctx->is_window_capture)
             recorder_update_window_geometry(rec_ctx);
         uint8_t* frame_data = recorder_capture_frame(rec_ctx, &linesize);
         if (frame_data) {
-            encoder_encode_video_frame(enc_ctx, frame_data);
+            /* capture_frame returns a tightly packed width x height RGB24 buffer */
+            encoder_encode_video_frame(enc_ctx, frame_data, linesize / 3, rec_ctx->height);
             free(frame_data);
         }
         usleep(1000000 / fps);
@@ -126,14 +139,14 @@ void* record_thread_func(void* arg) {
 
 /* Webcam preview thread */
 void* webcam_thread_func(void* arg) {
+    (void)arg;
     camera_thread_running = 1;
     avdevice_register_all();
     AVFormatContext *fmt_ctx = NULL;
     const AVInputFormat *input_fmt = av_find_input_format("v4l2");
     const char* device = "/dev/video0";
     AVDictionary *options = NULL;
-    const char* ws = gui_get_webcam_resolution(gui);
-    if (ws && strcmp(ws, "640x480") == 0)
+    if (webcam_640x480)
         av_dict_set(&options, "video_size", "640x480", 0);
     if (avformat_open_input(&fmt_ctx, device, input_fmt, &options) != 0) {
         fprintf(stderr, "Could not open webcam device\n");
@@ -163,8 +176,9 @@ void* webcam_thread_func(void* arg) {
         return NULL;
     }
     AVCodecContext *codec_ctx = avcodec_alloc_context3(codec);
-    avcodec_parameters_to_context(codec_ctx, fmt_ctx->streams[video_stream_index]->codecpar);
-    if (avcodec_open2(codec_ctx, codec, NULL) < 0) {
+    if (!codec_ctx ||
+        avcodec_parameters_to_context(codec_ctx, fmt_ctx->streams[video_stream_index]->codecpar) < 0 ||
+        avcodec_open2(codec_ctx, codec, NULL) < 0) {
         fprintf(stderr, "Could not open webcam codec\n");
         avcodec_free_context(&codec_ctx);
         avformat_close_input(&fmt_ctx);
@@ -178,11 +192,15 @@ void* webcam_thread_func(void* arg) {
     AVFrame *frame = av_frame_alloc();
     AVFrame *rgb_frame = av_frame_alloc();
     int num_bytes = av_image_get_buffer_size(AV_PIX_FMT_RGB24, codec_ctx->width, codec_ctx->height, 1);
-    uint8_t *buffer_data = (uint8_t *) av_malloc(num_bytes * sizeof(uint8_t));
-    av_image_fill_arrays(rgb_frame->data, rgb_frame->linesize, buffer_data, AV_PIX_FMT_RGB24,
-                           codec_ctx->width, codec_ctx->height, 1);
+    uint8_t *buffer_data = num_bytes > 0 ? (uint8_t *) av_malloc(num_bytes) : NULL;
+    if (!sws_ctx || !packet || !frame || !rgb_frame || !buffer_data ||
+        av_image_fill_arrays(rgb_frame->data, rgb_frame->linesize, buffer_data, AV_PIX_FMT_RGB24,
+                             codec_ctx->width, codec_ctx->height, 1) < 0) {
+        fprintf(stderr, "Could not set up webcam frame conversion\n");
+        camera_running = 0;
+    }
 
-    int sleep_duration = (ws && strcmp(ws, "640x480") == 0) ? 20000 : 30000;
+    int sleep_duration = webcam_640x480 ? 20000 : 30000;
     while (camera_running) {
         if (av_read_frame(fmt_ctx, packet) >= 0) {
             if (packet->stream_index == video_stream_index) {
@@ -199,10 +217,17 @@ void* webcam_thread_func(void* arg) {
                                                                      rgb_frame->linesize[0],
                                                                      NULL, NULL);
                         if (pixbuf) {
-                            PreviewData *pd = malloc(sizeof(PreviewData));
-                            pd->image = gui->preview_area;
-                            pd->pixbuf = g_object_ref(pixbuf);
-                            g_idle_add(update_preview_idle, pd);
+                            /* The idle callback runs later on the GTK thread, after
+                               buffer_data is overwritten (or freed), so hand it a copy. */
+                            GdkPixbuf *copy = gdk_pixbuf_copy(pixbuf);
+                            PreviewData *pd = copy ? malloc(sizeof(PreviewData)) : NULL;
+                            if (pd) {
+                                pd->image = gui->preview_area;
+                                pd->pixbuf = copy;
+                                g_idle_add(update_preview_idle, pd);
+                            } else if (copy) {
+                                g_object_unref(copy);
+                            }
                             g_object_unref(pixbuf);
                         }
                         av_frame_unref(frame);
@@ -288,20 +313,22 @@ static char* prompt_for_filename(GtkWindow *parent, const char *default_name) {
 
 /* Callback for the recording toggle button */
 static void on_record_toggle(GtkToggleButton *toggle_button, gpointer user_data) {
+    (void)user_data;
     if (gtk_toggle_button_get_active(toggle_button)) {
         gtk_button_set_label(GTK_BUTTON(toggle_button), "Stop Recording");
 
         /* Retrieve selections */
         RecordSource source = gui_get_record_source(gui);
         Quality quality = gui_get_quality(gui);
-        const char* resolution_choice = gui_get_resolution(gui);
+        char* resolution_choice = gui_get_resolution(gui);
         int capture_width, capture_height;
         int cap_x = 0, cap_y = 0;
 
         /* Get full desktop dimensions */
         Display *dpy = XOpenDisplay(NULL);
         if (!dpy) {
-            gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+            g_free(resolution_choice);
+            reset_record_toggle(toggle_button);
             return;
         }
         capture_width = DisplayWidth(dpy, DefaultScreen(dpy));
@@ -316,30 +343,32 @@ static void on_record_toggle(GtkToggleButton *toggle_button, gpointer user_data)
         } else if (strcmp(resolution_choice, "480p") == 0) {
             capture_width = 854; capture_height = 480;
         }
+        g_free(resolution_choice);
 
         Window target = 0;
         if (source == RECORD_SOURCE_WINDOW) {
             printf("Please click on the window you wish to record...\n");
             rec_ctx = recorder_init(0);
             if (!rec_ctx) {
-                gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+                reset_record_toggle(toggle_button);
                 return;
             }
             recorder_select_window(rec_ctx->display, &target, &rec_ctx->x, &rec_ctx->y, &capture_width, &capture_height);
             recorder_cleanup(rec_ctx);
             rec_ctx = recorder_init(target);
             if (!rec_ctx) {
-                gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+                reset_record_toggle(toggle_button);
                 return;
             }
         } else if (source == RECORD_SOURCE_MONITOR) {
-            const char* mon = gui_get_monitor_name(gui);
+            char* mon = gui_get_monitor_name(gui);
             if (mon && get_monitor_geometry(mon, &cap_x, &cap_y, &capture_width, &capture_height) != 0) {
-                /* Handle geometry not found if necessary */
+                fprintf(stderr, "Monitor '%s' not found, recording from the top-left corner\n", mon);
             }
+            g_free(mon);
             rec_ctx = recorder_init(0);
             if (!rec_ctx) {
-                gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+                reset_record_toggle(toggle_button);
                 return;
             }
             rec_ctx->x = cap_x;
@@ -347,7 +376,7 @@ static void on_record_toggle(GtkToggleButton *toggle_button, gpointer user_data)
         } else { /* RECORD_SOURCE_ALL */
             rec_ctx = recorder_init(0);
             if (!rec_ctx) {
-                gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+                reset_record_toggle(toggle_button);
                 return;
             }
         }
@@ -359,42 +388,58 @@ static void on_record_toggle(GtkToggleButton *toggle_button, gpointer user_data)
 
         /* Retrieve FPS and audio settings */
         int fps = gui_get_fps(gui);
+        record_fps = fps;
         AudioCodec audio_codec = gui_get_audio_codec(gui);
         int audio_bitrate = DEFAULT_AUDIO_BIT_RATE;
 
         enc_ctx = encoder_init(quality, capture_width, capture_height, fps, 44100, 2, audio_codec, audio_bitrate);
         if (!enc_ctx) {
             recorder_cleanup(rec_ctx);
-            gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+            rec_ctx = NULL;
+            reset_record_toggle(toggle_button);
             return;
         }
         audio_ctx = audio_init();
-        audio_start(audio_ctx);
-        int audio_toggle_state = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(gui->audio_toggle));
-        audio_set_capture(audio_ctx, audio_toggle_state);
+        if (audio_ctx) {
+            audio_start(audio_ctx);
+            int audio_toggle_state = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(gui->audio_toggle));
+            audio_set_capture(audio_ctx, audio_toggle_state);
+        } else {
+            fprintf(stderr, "Audio capture unavailable, recording video only\n");
+        }
 
         is_recording = 1;
         recording_start_time = time(NULL);
-        pthread_create(&record_thread, NULL, record_thread_func, NULL);
-        pthread_create(&audio_thread, NULL, audio_thread_func, NULL);
+        if (pthread_create(&record_thread, NULL, record_thread_func, NULL) != 0) {
+            fprintf(stderr, "Error starting recording thread\n");
+            is_recording = 0;
+            audio_cleanup(audio_ctx);
+            encoder_cleanup(enc_ctx);
+            recorder_cleanup(rec_ctx);
+            audio_ctx = NULL;
+            enc_ctx = NULL;
+            rec_ctx = NULL;
+            reset_record_toggle(toggle_button);
+            return;
+        }
+        audio_thread_started = audio_ctx &&
+            pthread_create(&audio_thread, NULL, audio_thread_func, NULL) == 0;
         g_timeout_add_seconds(1, update_info_callback, NULL);
     } else {
         gtk_button_set_label(GTK_BUTTON(toggle_button), "Start Recording");
+        if (!enc_ctx)
+            return;
         is_recording = 0;
         recorder_stop(rec_ctx);
         audio_stop(audio_ctx);
         pthread_join(record_thread, NULL);
-        pthread_join(audio_thread, NULL);
+        if (audio_thread_started)
+            pthread_join(audio_thread, NULL);
+        audio_thread_started = 0;
         encoder_finalize(enc_ctx);
 
         char original_fullpath[2048];
-        {
-            const char *home = getenv("HOME");
-            if (!home) home = ".";
-            char dirpath[1024];
-            snprintf(dirpath, sizeof(dirpath), "%s/Videos/Screenrecords/", home);
-            snprintf(original_fullpath, sizeof(original_fullpath), "%s%s", dirpath, enc_ctx->filename);
-        }
+        snprintf(original_fullpath, sizeof(original_fullpath), "%s", enc_ctx->fullpath);
         char *new_basename = prompt_for_filename(GTK_WINDOW(gui->window), enc_ctx->filename);
         if (new_basename) {
             char new_fullpath[2048];
@@ -433,19 +478,26 @@ static void on_record_toggle(GtkToggleButton *toggle_button, gpointer user_data)
 }
 
 /* Callback for the camera toggle button */
+static int webcam_thread_started = 0;
 static void on_camera_toggle(GtkToggleButton *toggle_button, gpointer user_data) {
+    (void)user_data;
     if (gtk_toggle_button_get_active(toggle_button)) {
         gtk_button_set_label(GTK_BUTTON(toggle_button), "Camera Off");
+        char *ws = gui_get_webcam_resolution(gui);
+        webcam_640x480 = (ws && strcmp(ws, "640x480") == 0);
+        g_free(ws);
         camera_running = 1;
-        if (pthread_create(&webcam_thread, NULL, webcam_thread_func, NULL) != 0) {
+        webcam_thread_started = pthread_create(&webcam_thread, NULL, webcam_thread_func, NULL) == 0;
+        if (!webcam_thread_started) {
             g_print("Error starting webcam preview thread\n");
+            camera_running = 0;
         }
     } else {
         gtk_button_set_label(GTK_BUTTON(toggle_button), "Camera On");
         camera_running = 0;
-        while (camera_thread_running)
-            usleep(5000);
-        pthread_join(webcam_thread, NULL);
+        if (webcam_thread_started)
+            pthread_join(webcam_thread, NULL);
+        webcam_thread_started = 0;
         gtk_image_clear(GTK_IMAGE(gui->preview_area));
         gtk_widget_set_size_request(gui->preview_area, 0, 0);
     }
@@ -453,6 +505,7 @@ static void on_camera_toggle(GtkToggleButton *toggle_button, gpointer user_data)
 
 /* Callback for the audio toggle button */
 static void on_audio_toggle(GtkToggleButton *toggle_button, gpointer user_data) {
+    (void)user_data;
     int state = gtk_toggle_button_get_active(toggle_button);
     if (audio_ctx)
         audio_set_capture(audio_ctx, state);

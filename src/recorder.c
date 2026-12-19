@@ -26,6 +26,7 @@ void recorder_select_window(Display *display, Window *target, int *x, int *y, in
                      ButtonPressMask, GrabModeSync, GrabModeAsync,
                      None, cross_cursor, CurrentTime) != GrabSuccess) {
         fprintf(stderr, "Could not grab pointer for window selection\n");
+        XUndefineCursor(display, DefaultRootWindow(display));
         XFreeCursor(display, cross_cursor);
         return;
     }
@@ -40,6 +41,7 @@ void recorder_select_window(Display *display, Window *target, int *x, int *y, in
     if (!XGetGeometry(display, ret_child, &ret_root, x, y, &uwidth, &uheight, &dummy_depth, &dummy_depth)) {
         fprintf(stderr, "Failed to get geometry of the selected window\n");
         XUngrabPointer(display, CurrentTime);
+        XUndefineCursor(display, DefaultRootWindow(display));
         XFreeCursor(display, cross_cursor);
         return;
     }
@@ -133,7 +135,7 @@ uint8_t* recorder_capture_frame(RecorderContext* ctx, int *linesize) {
         fprintf(stderr, "Failed to capture screen image\n");
         return NULL;
     }
-    int size = ctx->width * ctx->height * 3;
+    size_t size = (size_t)ctx->width * (size_t)ctx->height * 3;
     uint8_t *buffer = malloc(size);
     if (!buffer) {
         XDestroyImage(img);
@@ -142,7 +144,7 @@ uint8_t* recorder_capture_frame(RecorderContext* ctx, int *linesize) {
     for (int j = 0; j < ctx->height; j++) {
         for (int i = 0; i < ctx->width; i++) {
             unsigned long pixel = XGetPixel(img, i, j);
-            int index = (j * ctx->width + i) * 3;
+            size_t index = ((size_t)j * ctx->width + i) * 3;
             buffer[index]     = (pixel >> 16) & 0xff;  // Red
             buffer[index + 1] = (pixel >> 8) & 0xff;   // Green
             buffer[index + 2] = pixel & 0xff;          // Blue
